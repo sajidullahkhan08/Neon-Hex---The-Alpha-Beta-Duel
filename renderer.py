@@ -486,6 +486,36 @@ def draw_stats_overlay(
                   (box_rect.centerx, box_rect.centery), center=True)
 
 
+def draw_thinking_indicator(surface: pygame.Surface, tick: int) -> None:
+    """
+    Three pulsing glowing dots centred on the board panel.
+    Shown while the AI background thread is computing its move.
+    This lets the player know the game is alive and not frozen.
+    """
+    cx = C.LAYOUT.BOARD_W // 2
+    cy = C.LAYOUT.BOARD_H // 2
+    n_dots   = 3
+    spacing  = 28
+    dot_r    = 8
+
+    # Semi-transparent overlay so the board dims a little
+    dim = pygame.Surface((C.LAYOUT.BOARD_W, C.LAYOUT.BOARD_H), pygame.SRCALPHA)
+    dim.fill((0, 0, 0, 110))
+    surface.blit(dim, (0, 0))
+
+    # Label
+    draw_text(surface, "AI IS THINKING…", "medium", C.COLOR_AI,
+              (cx, cy - 40), center=True)
+
+    # Pulsing dots — each dot has a phase offset so they ripple
+    for i in range(n_dots):
+        phase  = (tick / 350.0 + i / n_dots) % 1.0
+        bright = 0.35 + 0.65 * abs(math.sin(phase * math.pi))
+        color  = tuple(int(c * bright) for c in C.COLOR_AI)
+        dx     = cx + (i - n_dots // 2) * spacing
+        draw_glowing_circle(surface, color, (dx, cy), dot_r)
+
+
 def draw_bottom_panel(surface: pygame.Surface) -> None:
     """Draw the bottom panel background and divider line."""
     panel_rect = pygame.Rect(0, C.LAYOUT.BOTTOM_Y,

@@ -12,6 +12,7 @@
 
 import sys
 import math
+import threading
 import pygame
 import pygame.gfxdraw
 
@@ -41,6 +42,10 @@ class GameState:
         self.search_trace: list[dict] = []
         self.ai_stats: dict | None    = None
         self.depth          = depth
+
+        # Threading — AI search runs in a background daemon thread
+        self._ai_thread: threading.Thread | None = None
+        self._ai_result = None   # set by worker thread when search completes
 
         # Animation playback
         self.anim_start_tick  = 0     # pygame.time.get_ticks() snapshot
@@ -78,19 +83,42 @@ def check_and_handle_win(gs: GameState, player: int) -> bool:
 
 def trigger_ai(gs: GameState) -> None:
     """
-    Run the full Minimax search (instant due to move ordering) and store
-    the result. Transitions state to AI_ANIMATING immediately.
+    Launch the Minimax search in a background thread so the game loop
+    stays responsive (60 FPS) while the AI computes.
+
+    Flow:
+      1. Snapshot the board and depth into the closure.
+      2. Start a daemon Thread — it will not block the process from exiting.
+      3. The worker sets gs._ai_result when done.
+      4. The main game loop detects the result and transitions to AI_ANIMATING.
     """
-    gs.state = C.STATE_AI_THINKING
+    gs.state      = C.STATE_AI_THINKING
+    gs._ai_result = None
 
-    engine = AIEngine(gs.grid, ai_player=C.PLAYER_AI, depth=gs.depth)
-    best_move, trace, stats = engine.find_best_move()
+    # Snapshot board NOW (before any future moves can change it)
+    board_snapshot = gs.grid.clone()
+    depth_snapshot = gs.depth
 
+    def _worker():
+        engine = AIEngine(board_snapshot, ai_player=C.PLAYER_AI,
+                          depth=depth_snapshot)
+        gs._ai_result = engine.find_best_move()   # tuple: (move, trace, stats)
+
+    gs._ai_thread = threading.Thread(target=_worker, daemon=True)
+    gs._ai_thread.start()
+
+
+def check_ai_thread(gs: GameState) -> None:
+    """
+    Called every frame while in AI_THINKING state.
+    When the worker thread finishes, transition to AI_ANIMATING.
+    """
+    if gs._ai_result is None:
+        return   # still computing
+    best_move, trace, stats = gs._ai_result
     gs.ai_best_move  = best_move
     gs.search_trace  = trace
     gs.ai_stats      = stats
-
-    # Begin animated playback
     gs.anim_start_tick = pygame.time.get_ticks()
     gs.anim_revealed   = 0
     gs.state           = C.STATE_AI_ANIMATING
@@ -211,6 +239,10 @@ def render_frame(
     R.draw_status_bar(surface, gs.state, gs.winner, gs.current_player)
     R.draw_legend(surface)
 
+    # --- Thinking animation overlay while AI thread is running ---
+    if gs.state == C.STATE_AI_THINKING:
+        R.draw_thinking_indicator(surface, pygame.time.get_ticks())
+
     # --- Right panel: tree ---
     R.draw_tree_panel(surface, gs.search_trace, gs.anim_revealed)
 
@@ -264,6 +296,10 @@ def main() -> None:
 
         # --- Win-path pulse oscillator ---
         gs.win_pulse = (pygame.time.get_ticks() % 2000) / 2000.0
+
+        # --- Thread result check (AI_THINKING → AI_ANIMATING) ---
+        if gs.state == C.STATE_AI_THINKING:
+            check_ai_thread(gs)
 
         # --- Animation tick ---
         if gs.state == C.STATE_AI_ANIMATING:

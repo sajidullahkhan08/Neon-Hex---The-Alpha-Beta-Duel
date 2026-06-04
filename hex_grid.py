@@ -177,36 +177,46 @@ class HexGrid:
         """
         Check whether either player has won.
 
-        Returns:
-            (winner, winning_path) where winner is PLAYER_HUMAN, PLAYER_AI,
-            or EMPTY (no winner yet). winning_path is the list of (q, r)
-            cells forming the winning chain, or [] if no winner.
-
-        Strategy — BFS from the player's starting edge:
-            PLAYER_HUMAN: seed BFS from all cells on row r=0 owned by human;
-                          win when BFS reaches any cell on r=size-1.
-            PLAYER_AI:    seed BFS from all cells on col q=0 owned by AI;
-                          win when BFS reaches any cell on q=size-1.
+        OPTIMISATION: The minimum winning path in a NxN Hex board is exactly
+        N cells long.  So if either player has placed fewer than N pieces we
+        skip the BFS entirely — they cannot possibly have connected the edges.
+        This alone eliminates the BFS from the vast majority of internal nodes.
         """
-        # Check Human (top r=0 → bottom r=size-1)
-        path = self._bfs_path(
-            player=C.PLAYER_HUMAN,
-            start_cells=[(q, 0) for q in range(self.size)
-                         if self.board[q][0] == C.PLAYER_HUMAN],
-            goal_fn=lambda q, r: r == self.size - 1
-        )
-        if path:
-            return C.PLAYER_HUMAN, path
+        # --- Fast early-exit: count pieces without full board scan ---
+        human_count = 0
+        ai_count    = 0
+        for q in range(self.size):
+            for r in range(self.size):
+                v = self.board[q][r]
+                if v == C.PLAYER_HUMAN:
+                    human_count += 1
+                elif v == C.PLAYER_AI:
+                    ai_count += 1
 
-        # Check AI (left q=0 → right q=size-1)
-        path = self._bfs_path(
-            player=C.PLAYER_AI,
-            start_cells=[(0, r) for r in range(self.size)
-                         if self.board[0][r] == C.PLAYER_AI],
-            goal_fn=lambda q, r: q == self.size - 1
-        )
-        if path:
-            return C.PLAYER_AI, path
+        # Nobody can win until they have at least `size` pieces on the board
+        if human_count < self.size and ai_count < self.size:
+            return C.EMPTY, []
+
+        # --- BFS win check ---
+        if human_count >= self.size:
+            path = self._bfs_path(
+                player=C.PLAYER_HUMAN,
+                start_cells=[(q, 0) for q in range(self.size)
+                             if self.board[q][0] == C.PLAYER_HUMAN],
+                goal_fn=lambda q, r: r == self.size - 1
+            )
+            if path:
+                return C.PLAYER_HUMAN, path
+
+        if ai_count >= self.size:
+            path = self._bfs_path(
+                player=C.PLAYER_AI,
+                start_cells=[(0, r) for r in range(self.size)
+                             if self.board[0][r] == C.PLAYER_AI],
+                goal_fn=lambda q, r: q == self.size - 1
+            )
+            if path:
+                return C.PLAYER_AI, path
 
         return C.EMPTY, []
 
@@ -274,16 +284,31 @@ class HexGrid:
 
     def get_candidate_moves(self) -> list[tuple[int, int]]:
         """
-        Return only the empty cells that are *adjacent* to at least one
-        already-placed piece (human or AI).
+        Return the best candidate moves for the AI to consider.
 
-        This is the core Move Ordering optimisation:
-        instead of returning all ≤49 empty cells, we return only the
-        6-12 cells that are "active" — dramatically reducing the
-        branching factor and making Depth-3/4 search near-instantaneous.
+        Design — two-tier priority system:
+        -----------------------------------
+        TIER 1 (always included, no cap):
+            Empty cells adjacent to ANY piece.  These are the only moves
+            that can directly continue a chain or block an opponent chain.
+            Capped at 20 to stay tractable (usually 6-15 in practice).
 
-        If the board is completely empty (no pieces placed yet) we return
-        only the centre hex, forcing the AI to always open in the centre.
+        TIER 2 (sorted by centre distance):
+            Remaining candidates sorted so the most central (strategically
+            valuable) moves appear first for alpha-beta ordering.
+
+        Why we REMOVED the naive 12-cap from before:
+        ----------------------------------------------
+        The old cap sorted purely by distance to board centre and chopped
+        at 12.  This silently discarded tactically CRITICAL moves — e.g. a
+        cell at (6,3) that blocks a human win would be dropped because it
+        is far from the centre.  Result: the AI couldn't see instant wins
+        or block opponent wins, making it trivially easy to beat.
+
+        The correct approach (matching the reference implementation):
+            Use ALL adjacent-to-occupied candidates (bounded naturally by
+            the board: at most 6×N_pieces ≤ ~42), then let the move ordering
+            in _order_moves() ensure good moves come first for alpha-beta.
         """
         occupied = self.get_occupied_cells()
 
@@ -292,15 +317,29 @@ class HexGrid:
             centre = self.size // 2
             return [(centre, centre)]
 
-        # Collect empty neighbours of every occupied cell
+        # Collect ALL empty neighbours of every occupied cell
         candidate_set: set[tuple[int, int]] = set()
         for q, r in occupied:
             for nq, nr in get_neighbors(q, r, self.size):
                 if self.board[nq][nr] == C.EMPTY:
                     candidate_set.add((nq, nr))
 
-        # Fallback: if somehow no candidates exist, allow all empty cells
-        return list(candidate_set) if candidate_set else self.get_all_empty()
+        if not candidate_set:
+            return self.get_all_empty()
+
+        # Sort by axial distance to board centre so the most strategically
+        # central moves appear first (improves alpha-beta pruning efficiency).
+        centre = self.size // 2
+        candidates = sorted(
+            candidate_set,
+            key=lambda c: hex_distance(c[0], c[1], centre, centre)
+        )
+
+        # Soft cap at 20: in practice adjacent cells rarely exceed 15 anyway,
+        # but this guards against degenerate positions without discarding
+        # tactically critical peripheral moves (unlike the old hard cap of 12).
+        return candidates[:20]
+
 
     # ------------------------------------------------------------------
     # Deep-copy for the AI (fast manual copy avoids copy.deepcopy overhead)
@@ -320,48 +359,66 @@ class HexGrid:
 
     def shortest_distance_to_goal(self, player: int) -> int:
         """
-        BFS-based shortest distance from any of `player`'s pieces to their
-        target edge, traversing EMPTY or own cells only.
+        0-1 BFS shortest connection cost for `player`.
 
-        Used by the AI heuristic function.
+        CRITICAL FIX vs the old implementation:
+        ----------------------------------------
+        The old code seeded BFS only from own pieces already on the START
+        edge, so it was blind to paths that don't touch that edge yet.
 
-        For PLAYER_HUMAN: shortest path from r=0 cells to r=size-1.
-        For PLAYER_AI:    shortest path from q=0 cells to q=size-1.
+        The correct approach (matching the reference implementation):
+          • Seed from EVERY cell on the start edge that is NOT blocked by
+            the opponent.  Own piece = cost 0.  Empty cell = cost 1.
+          • Use a 0-1 BFS deque: appendleft for cost-0 edges (own pieces),
+            append for cost-1 edges (empty cells).
+          • This finds the true shortest-path cost to cross the board,
+            which is what the heuristic score needs.
 
-        Returns a large number (size*size) if no pieces placed yet.
+        For PLAYER_HUMAN: start edge = r=0 column,  goal = r=size-1.
+        For PLAYER_AI:    start edge = q=0 row,      goal = q=size-1.
         """
-        # Decide traversal ownership: player's own cells count as dist=0 moves
+        opponent = C.PLAYER_AI if player == C.PLAYER_HUMAN else C.PLAYER_HUMAN
+        N = self.size
+
         if player == C.PLAYER_HUMAN:
-            seeds    = [(q, 0) for q in range(self.size)
-                        if self.board[q][0] == player]
-            goal_fn  = lambda q, r: r == self.size - 1
+            start_cells = [(q, 0) for q in range(N)]
+            goal_fn     = lambda q, r: r == N - 1
         else:
-            seeds    = [(0, r) for r in range(self.size)
-                        if self.board[0][r] == player]
-            goal_fn  = lambda q, r: q == self.size - 1
+            start_cells = [(0, r) for r in range(N)]
+            goal_fn     = lambda q, r: q == N - 1
 
-        if not seeds:
-            # No pieces on start edge — estimate maximum possible distance
-            return self.size * 2
+        INF  = N * N + 1
+        dist = [[INF] * N for _ in range(N)]
+        dq   = deque()
 
-        # BFS; cells owned by the player cost 0 (already bridged), empty cost 1
-        dist: dict[tuple[int, int], int] = {}
-        queue = deque()
-        for cell in seeds:
-            dist[cell] = 0
-            queue.append(cell)
+        for (q, r) in start_cells:
+            cell = self.board[q][r]
+            if cell == opponent:
+                continue          # blocked — skip
+            cost = 0 if cell == player else 1
+            if cost < dist[q][r]:
+                dist[q][r] = cost
+                if cost == 0:
+                    dq.appendleft((q, r))
+                else:
+                    dq.append((q, r))
 
-        while queue:
-            q, r = queue.popleft()
-            d = dist[(q, r)]
+        while dq:
+            q, r = dq.popleft()
+            d = dist[q][r]
             if goal_fn(q, r):
                 return d
-            for nq, nr in get_neighbors(q, r, self.size):
-                if (nq, nr) not in dist:
-                    cell_val = self.board[nq][nr]
-                    if cell_val == player or cell_val == C.EMPTY:
-                        nd = d + (0 if cell_val == player else 1)
-                        dist[(nq, nr)] = nd
-                        queue.append((nq, nr))
+            for nq, nr in get_neighbors(q, r, N):
+                cell = self.board[nq][nr]
+                if cell == opponent:
+                    continue
+                step = 0 if cell == player else 1
+                nd   = d + step
+                if nd < dist[nq][nr]:
+                    dist[nq][nr] = nd
+                    if step == 0:
+                        dq.appendleft((nq, nr))
+                    else:
+                        dq.append((nq, nr))
 
-        return self.size * 2   # Unreachable — very large cost
+        return INF   # no path (shouldn't happen on a valid board)

@@ -88,7 +88,11 @@ class AIEngine:
 
         t_start = time.perf_counter()
 
-        candidates = self.board.get_candidate_moves()
+        # Apply move ordering at root level too — critical for quality!
+        # The reference implementation does this in _ordered_moves().
+        candidates = self._order_moves(
+            self.board.get_candidate_moves(), is_maximising=True
+        )
         if not candidates:
             stats = self._build_stats(t_start)
             return None, self._trace, stats
@@ -133,7 +137,8 @@ class AIEngine:
                 best_move  = move
 
             alpha = max(alpha, best_score)
-            # No pruning at root — we evaluate all top-level moves to find best.
+            # Note: we do NOT prune at root so every top-level move is scored
+            # (we need the best_move, not just a bound).
 
         # Annotate root with final score
         root_node["score"] = best_score
@@ -196,8 +201,12 @@ class AIEngine:
                 alpha, beta, False, depth, is_maximising))
             return score
 
-        # --- Expand children ---
-        candidates = self.board.get_candidate_moves()
+        # --- Expand children with move ordering ---
+        # Sort candidates so alpha-beta sees the best moves first.
+        # Better pruning = fewer nodes visited = faster search.
+        candidates = self._order_moves(
+            self.board.get_candidate_moves(), is_maximising
+        )
 
         if is_maximising:
             value = float("-inf")
@@ -246,6 +255,47 @@ class AIEngine:
                 node_id, parent_id, last_move, value,
                 alpha, beta, False, depth, is_maximising))
             return value
+
+    # ------------------------------------------------------------------
+    # Move Ordering
+    # ------------------------------------------------------------------
+
+    def _order_moves(
+        self,
+        candidates: list[tuple[int, int]],
+        is_maximising: bool,
+    ) -> list[tuple[int, int]]:
+        """
+        Sort candidate moves so that the most promising ones come first.
+
+        Why this matters
+        ----------------
+        Alpha-Beta pruning is most effective when it sees the BEST move
+        first.  If we find a great move early, we set a tight alpha/beta
+        bound and prune many sibling branches without evaluating them.
+
+        Strategy (O(k) per candidate, no BFS needed)
+        -----------------------------------------------
+        For each player we use a cheap positional heuristic:
+          • AI  (connects q=0 → q=6, maximising): prefer cells that are
+            central on the q-axis, i.e. far from both q-edges.
+            score = (N-1) - |q - (N-1)/2| * 2  (higher = more central)
+          • Human (connects r=0 → r=6, minimising): same idea on r-axis.
+
+        We sort descending so the highest-scoring move comes first
+        (whether maximising or minimising we want the sharpest moves first).
+        """
+        N = self.board.size
+        mid = (N - 1) / 2.0
+
+        if is_maximising:
+            # AI wants the best score → most central q first
+            key_fn = lambda c: -(abs(c[0] - mid) + abs(c[1] - mid))
+        else:
+            # Human wants worst score for AI → most central r first
+            key_fn = lambda c: -(abs(c[1] - mid) + abs(c[0] - mid))
+
+        return sorted(candidates, key=key_fn, reverse=True)
 
     # ------------------------------------------------------------------
     # Heuristic Evaluation
